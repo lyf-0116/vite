@@ -67,10 +67,13 @@ Vite caches the pre-bundled dependencies in `node_modules/.vite`. It determines 
 
 - Package manager lockfile content, e.g. `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `aube-lock.yaml` or `nub.lock`.
 - Patches folder modification time.
+- Declared dependency fields in the project's `package.json`.
 - Relevant fields in your `vite.config.js`, if present.
 - `NODE_ENV` value.
 
 The pre-bundling step will only need to be re-run when one of the above has changed.
+
+The config fingerprint includes resolved options that affect dependency scanning and bundling, plus the ordered fingerprints of plugins that participate in dependency resolution or `optimizeDeps.rolldownOptions`. Adding a build-only plugin or reordering plugins that do not affect dependency optimization does not invalidate an otherwise valid cache.
 
 If for some reason you want to force Vite to re-bundle deps, you can either start the dev server with the `--force` command line option, or manually delete the `node_modules/.vite` cache directory.
 

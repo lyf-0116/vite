@@ -29,6 +29,7 @@ import {
   createDebugger,
   flattenId,
   getHash,
+  isObject,
   isOptimizable,
   lookupFile,
   normalizeId,
@@ -414,7 +415,7 @@ export async function loadCachedDepOptimizationMetadata(
         cachedMetadata.lockfileHash !== getLockfileHash(environment.config.root)
       ) {
         environment.logger.info(
-          'Re-optimizing dependencies because lockfile has changed',
+          'Re-optimizing dependencies because the lockfile or package dependency manifest has changed',
           {
             timestamp: true,
           },
@@ -1323,7 +1324,7 @@ function getConfigHash(environment: Environment): string {
       tsconfig: config.tsconfig,
       resolve: config.resolve,
       assetsInclude: config.assetsInclude,
-      plugins: config.plugins.map((p) => p.name),
+      discoveryResolvePlugins: getResolvePluginFingerprints(config.plugins),
       optimizeDeps: {
         include: optimizeDeps.include
           ? unique(optimizeDeps.include).sort()
@@ -1344,6 +1345,12 @@ function getConfigHash(environment: Environment): string {
         },
       },
       optimizeDepsPluginNames: config.optimizeDepsPluginNames,
+      optimizeDepsPlugins: getPluginFingerprints(
+        arraify(optimizeDeps.rolldownOptions?.plugins),
+      ),
+      optimizeDepsOutputPlugins: getPluginFingerprints(
+        arraify(optimizeDeps.rolldownOptions?.output?.plugins),
+      ),
     },
     (_, value) => {
       if (typeof value === 'function' || value instanceof RegExp) {
@@ -1355,10 +1362,75 @@ function getConfigHash(environment: Environment): string {
   return getHash(content)
 }
 
+function getPluginFingerprints(plugins: unknown): unknown[] {
+  return arraify(plugins)
+    .filter(Boolean)
+    .map((plugin) => ({ ...(plugin as object) }))
+}
+
+function getResolvePluginFingerprints(plugins: readonly unknown[]): unknown[] {
+  const resolvePlugins = plugins.filter(
+    (plugin): plugin is Record<string, unknown> =>
+      !!plugin && typeof plugin === 'object' && 'resolveId' in plugin,
+  )
+
+  const sortedPlugins: Record<string, unknown>[] = []
+  let preCount = 0
+  let normalCount = 0
+  let postCount = 0
+  for (const plugin of resolvePlugins) {
+    const resolveId = plugin.resolveId
+    const order =
+      resolveId && typeof resolveId === 'object'
+        ? (resolveId as { order?: string }).order
+        : undefined
+    if (order === 'pre') {
+      sortedPlugins.splice(preCount++, 0, plugin)
+    } else if (order === 'post') {
+      sortedPlugins.splice(preCount + normalCount + postCount++, 0, plugin)
+    } else {
+      sortedPlugins.splice(preCount + normalCount++, 0, plugin)
+    }
+  }
+
+  return sortedPlugins.map((plugin) => ({ ...plugin }))
+}
+
+function getPackageManifestDependencyFingerprint(root: string): string {
+  const manifestPath = path.join(root, 'package.json')
+  let manifest: unknown
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'))
+  } catch {
+    return ''
+  }
+
+  if (!manifest || typeof manifest !== 'object') return ''
+  const pkg = manifest as Record<string, unknown>
+  const fingerprint = {
+    dependencies: pkg.dependencies,
+    devDependencies: pkg.devDependencies,
+    optionalDependencies: pkg.optionalDependencies,
+    peerDependencies: pkg.peerDependencies,
+    overrides: pkg.overrides,
+    resolutions: pkg.resolutions,
+    packageManager: pkg.packageManager,
+    pnpm: isObject(pkg.pnpm)
+      ? {
+          overrides: (pkg.pnpm as Record<string, unknown>).overrides,
+          patchedDependencies: (pkg.pnpm as Record<string, unknown>)
+            .patchedDependencies,
+        }
+      : undefined,
+  }
+  return JSON.stringify(fingerprint)
+}
+
 export function getLockfileHash(root: string): string {
   const lockfilePath =
     lookupFile(root, lockfilePaths) ?? lookupFile(root, fallbackLockfilePaths)
   let content = lockfilePath ? fs.readFileSync(lockfilePath, 'utf-8') : ''
+  content += getPackageManifestDependencyFingerprint(root)
   if (lockfilePath) {
     const normalizedLockfilePath = lockfilePath.replaceAll('\\', '/')
     const lockfileFormat = [
