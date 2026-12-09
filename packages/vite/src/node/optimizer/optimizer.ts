@@ -382,11 +382,8 @@ export function createDepsOptimizer(
       const needsReload =
         needsInteropMismatch.length > 0 ||
         metadata.hash !== newData.hash ||
-        Object.keys(metadata.optimized).some((dep) => {
-          return (
-            metadata.optimized[dep].fileHash !== newData.optimized[dep].fileHash
-          )
-        })
+        hasChangedOptimizedDepInfo(metadata.optimized, newData.optimized) ||
+        hasChangedOptimizedDepInfo(metadata.chunks, newData.chunks)
 
       const commitProcessing = async () => {
         await processingResult.commit()
@@ -810,4 +807,22 @@ function findInteropMismatches(
     }
   }
   return needsInteropMismatch
+}
+
+function hasChangedOptimizedDepInfo(
+  previous: Record<string, OptimizedDepInfo>,
+  next: Record<string, OptimizedDepInfo>,
+): boolean {
+  for (const id in previous) {
+    const previousInfo = previous[id]
+    const nextInfo = next[id]
+    if (!nextInfo) return true
+    if (
+      previousInfo.file !== nextInfo.file ||
+      previousInfo.fileHash !== nextInfo.fileHash
+    ) {
+      return true
+    }
+  }
+  return false
 }

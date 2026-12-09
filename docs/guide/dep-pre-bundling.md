@@ -47,7 +47,7 @@ export default defineConfig({
 })
 ```
 
-When making changes to the linked dep, restart the dev server with the `--force` command line option for the changes to take effect.
+When the linked dep is included in optimization, Vite hashes its source files as part of the dependency cache key. Changes to the linked dep are therefore picked up when the dev server restarts without requiring `--force`. You can still use the `--force` command line option to unconditionally re-bundle dependencies.
 
 ## Customizing the Behavior
 
@@ -66,11 +66,15 @@ You can further customize Rolldown too with the [`optimizeDeps.rolldownOptions` 
 Vite caches the pre-bundled dependencies in `node_modules/.vite`. It determines whether it needs to re-run the pre-bundling step based on a few sources:
 
 - Package manager lockfile content, e.g. `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `aube-lock.yaml` or `nub.lock`.
-- Patches folder modification time.
+- Declared dependency fields in the project's `package.json`.
+- Patch file contents.
+- Source files of optimized linked dependencies.
 - Relevant fields in your `vite.config.js`, if present.
 - `NODE_ENV` value.
 
 The pre-bundling step will only need to be re-run when one of the above has changed.
+
+The config fingerprint includes resolved options that affect dependency scanning and bundling, plus the ordered fingerprints of plugins that participate in dependency resolution or `optimizeDeps.rolldownOptions`. Adding a build-only plugin or reordering plugins that do not affect dependency optimization does not invalidate an otherwise valid cache.
 
 If for some reason you want to force Vite to re-bundle deps, you can either start the dev server with the `--force` command line option, or manually delete the `node_modules/.vite` cache directory.
 

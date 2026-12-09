@@ -29,10 +29,12 @@ import {
   createDebugger,
   flattenId,
   getHash,
+  isInNodeModules,
   isOptimizable,
   lookupFile,
   normalizeId,
   normalizePath,
+  safeRealpathSync,
   tryStatSync,
   unique,
 } from '../utils'
@@ -343,8 +345,9 @@ export async function optimizeExplicitEnvironmentDeps(
 export function initDepsOptimizerMetadata(
   environment: Environment,
   timestamp?: string,
+  deps?: Record<string, OptimizedDepInfo>,
 ): DepOptimizationMetadata {
-  const { lockfileHash, configHash, hash } = getDepHash(environment)
+  const { lockfileHash, configHash, hash } = getDepHash(environment, deps)
   return {
     hash,
     lockfileHash,
@@ -410,18 +413,24 @@ export async function loadCachedDepOptimizationMetadata(
     } catch {}
     // hash is consistent, no need to re-bundle
     if (cachedMetadata) {
-      if (
-        cachedMetadata.lockfileHash !== getLockfileHash(environment.config.root)
-      ) {
+      const currentHashes = getDepHash(environment, cachedMetadata.optimized)
+      if (cachedMetadata.lockfileHash !== currentHashes.lockfileHash) {
         environment.logger.info(
-          'Re-optimizing dependencies because lockfile has changed',
+          'Re-optimizing dependencies because the lockfile or package dependency manifest has changed',
           {
             timestamp: true,
           },
         )
-      } else if (cachedMetadata.configHash !== getConfigHash(environment)) {
+      } else if (cachedMetadata.configHash !== currentHashes.configHash) {
         environment.logger.info(
           'Re-optimizing dependencies because vite config has changed',
+          {
+            timestamp: true,
+          },
+        )
+      } else if (cachedMetadata.hash !== currentHashes.hash) {
+        environment.logger.info(
+          'Re-optimizing dependencies because linked dependency source has changed',
           {
             timestamp: true,
           },
@@ -486,7 +495,7 @@ export function toDiscoveredDependencies(
   timestamp?: string,
 ): Record<string, OptimizedDepInfo> {
   const browserHash = getOptimizedBrowserHash(
-    getDepHash(environment).hash,
+    getDepHash(environment, deps).hash,
     deps,
     timestamp,
   )
@@ -537,7 +546,7 @@ export function runOptimizeDeps(
     `{\n  "type": "module"\n}\n`,
   )
 
-  const metadata = initDepsOptimizerMetadata(environment)
+  const metadata = initDepsOptimizerMetadata(environment, undefined, depsInfo)
 
   metadata.browserHash = getOptimizedBrowserHash(
     metadata.hash,
@@ -686,10 +695,14 @@ export function runOptimizeDeps(
               id,
               file,
               ...info,
-              // We only need to hash the chunk.imports in to check for stability, but adding the hash
-              // and file path gives us a unique hash that may be useful for other things in the future
+              // Hash the generated code as well as its imports so source changes
+              // that keep the same chunk graph (e.g. linked dependencies) still
+              // invalidate the browser module graph.
               fileHash: getHash(
-                metadata.hash + file + JSON.stringify(chunk.imports),
+                metadata.hash +
+                  file +
+                  chunk.code +
+                  JSON.stringify(chunk.imports),
               ),
               browserHash: metadata.browserHash,
               // After bundling we have more information and can warn the user about legacy packages
@@ -716,6 +729,7 @@ export function runOptimizeDeps(
                 id,
                 file,
                 needsInterop: false,
+                fileHash: getHash(metadata.hash + file + chunk.code),
                 browserHash: metadata.browserHash,
                 isDynamicEntry: chunk.isDynamicEntry,
               })
@@ -1039,12 +1053,21 @@ function parseDepsOptimizerMetadata(
     })
   }
   for (const id of Object.keys(chunks)) {
-    addOptimizedDepInfo(metadata, 'chunks', {
+    const chunkInfo: OptimizedDepInfo = {
       ...chunks[id],
       id,
       browserHash,
       needsInterop: false,
-    })
+    }
+    // Chunk file hashes are not persisted to keep the metadata record shape
+    // stable. Recompute it from the cached file so a later runtime re-optimization
+    // can still detect an unchanged chunk name whose content has changed.
+    try {
+      chunkInfo.fileHash = getHash(
+        hash + chunkInfo.file + fs.readFileSync(chunkInfo.file, 'utf-8'),
+      )
+    } catch {}
+    addOptimizedDepInfo(metadata, 'chunks', chunkInfo)
   }
   return metadata
 }
@@ -1323,7 +1346,7 @@ function getConfigHash(environment: Environment): string {
       tsconfig: config.tsconfig,
       resolve: config.resolve,
       assetsInclude: config.assetsInclude,
-      plugins: config.plugins.map((p) => p.name),
+      discoveryResolvePlugins: getResolvePluginFingerprints(config.plugins),
       optimizeDeps: {
         include: optimizeDeps.include
           ? unique(optimizeDeps.include).sort()
@@ -1344,6 +1367,12 @@ function getConfigHash(environment: Environment): string {
         },
       },
       optimizeDepsPluginNames: config.optimizeDepsPluginNames,
+      optimizeDepsPlugins: getPluginFingerprints(
+        arraify(optimizeDeps.rolldownOptions?.plugins),
+      ),
+      optimizeDepsOutputPlugins: getPluginFingerprints(
+        arraify(optimizeDeps.rolldownOptions?.output?.plugins),
+      ),
     },
     (_, value) => {
       if (typeof value === 'function' || value instanceof RegExp) {
@@ -1355,10 +1384,45 @@ function getConfigHash(environment: Environment): string {
   return getHash(content)
 }
 
+function getPluginFingerprints(plugins: unknown): unknown[] {
+  return arraify(plugins)
+    .filter(Boolean)
+    .map((plugin) => ({ ...(plugin as object) }))
+}
+
+function getResolvePluginFingerprints(plugins: readonly unknown[]): unknown[] {
+  const resolvePlugins = plugins.filter(
+    (plugin): plugin is Record<string, unknown> =>
+      !!plugin && typeof plugin === 'object' && 'resolveId' in plugin,
+  )
+
+  const sortedPlugins: Record<string, unknown>[] = []
+  let preCount = 0
+  let normalCount = 0
+  let postCount = 0
+  for (const plugin of resolvePlugins) {
+    const resolveId = plugin.resolveId
+    const order =
+      resolveId && typeof resolveId === 'object'
+        ? (resolveId as { order?: string }).order
+        : undefined
+    if (order === 'pre') {
+      sortedPlugins.splice(preCount++, 0, plugin)
+    } else if (order === 'post') {
+      sortedPlugins.splice(preCount + normalCount + postCount++, 0, plugin)
+    } else {
+      sortedPlugins.splice(preCount + normalCount++, 0, plugin)
+    }
+  }
+
+  return sortedPlugins.map((plugin) => ({ ...plugin }))
+}
+
 export function getLockfileHash(root: string): string {
   const lockfilePath =
     lookupFile(root, lockfilePaths) ?? lookupFile(root, fallbackLockfilePaths)
   let content = lockfilePath ? fs.readFileSync(lockfilePath, 'utf-8') : ''
+  content += getPackageManifestDependencyFingerprint(root)
   if (lockfilePath) {
     const normalizedLockfilePath = lockfilePath.replaceAll('\\', '/')
     const lockfileFormat = [
@@ -1375,13 +1439,14 @@ export function getLockfileHash(root: string): string {
       const stat = tryStatSync(fullPath)
       if (stat?.isDirectory()) {
         // the patches directory's mtime only changes when entries are added
-        // or removed, so use each patch file's mtime to also detect in-place
-        // edits and overwrites of existing patch files
+        // or removed, so hash each patch file's contents to also detect
+        // in-place edits and overwrites that keep the file timestamp unchanged
         for (const name of fs.readdirSync(fullPath)) {
           if (!name.endsWith('.patch')) continue
-          const fileStat = tryStatSync(path.join(fullPath, name))
+          const patchPath = path.join(fullPath, name)
+          const fileStat = tryStatSync(patchPath)
           if (fileStat?.isFile()) {
-            content += name + fileStat.mtimeMs.toString()
+            content += name + getHash(fs.readFileSync(patchPath), 16)
           }
         }
       }
@@ -1390,19 +1455,179 @@ export function getLockfileHash(root: string): string {
   return getHash(content)
 }
 
-function getDepHash(environment: Environment): {
+function getPackageManifestDependencyFingerprint(root: string): string {
+  let manifest: unknown
+  try {
+    manifest = JSON.parse(
+      fs.readFileSync(path.join(root, 'package.json'), 'utf-8'),
+    )
+  } catch {
+    return ''
+  }
+  if (!manifest || typeof manifest !== 'object') return ''
+
+  const pkg = manifest as Record<string, unknown>
+  const pnpm =
+    pkg.pnpm && typeof pkg.pnpm === 'object'
+      ? (pkg.pnpm as Record<string, unknown>)
+      : undefined
+  const fingerprint = {
+    dependencies: pkg.dependencies,
+    devDependencies: pkg.devDependencies,
+    optionalDependencies: pkg.optionalDependencies,
+    peerDependencies: pkg.peerDependencies,
+    overrides: pkg.overrides,
+    resolutions: pkg.resolutions,
+    packageManager: pkg.packageManager,
+    pnpm: pnpm
+      ? {
+          overrides: pnpm.overrides,
+          patchedDependencies: pnpm.patchedDependencies,
+        }
+      : undefined,
+  }
+  return Object.values(fingerprint).some((value) => value !== undefined)
+    ? JSON.stringify(fingerprint)
+    : ''
+}
+
+function getDepHash(
+  environment: Environment,
+  deps?: Record<string, string | { src?: string }>,
+): {
   lockfileHash: string
   configHash: string
   hash: string
 } {
   const lockfileHash = getLockfileHash(environment.config.root)
   const configHash = getConfigHash(environment)
-  const hash = getHash(lockfileHash + configHash)
+  const linkedDepsHash = getLinkedDepsHash(environment, deps)
+  const hash = getHash(lockfileHash + configHash + linkedDepsHash)
   return {
     hash,
     lockfileHash,
     configHash,
   }
+}
+
+function getLinkedDepsHash(
+  environment: Environment,
+  deps?: Record<string, string | { src?: string }>,
+): string {
+  if (!deps) return ''
+
+  const root = normalizePath(environment.config.root)
+  let rootRealPath = root
+  try {
+    rootRealPath = normalizePath(safeRealpathSync(root))
+  } catch {}
+
+  const linkedPackageDirs = new Set<string>()
+  for (const dep of Object.values(deps)) {
+    const src = typeof dep === 'string' ? dep : dep.src
+    if (!src || !path.isAbsolute(src)) continue
+
+    const normalizedSrc = normalizePath(src)
+    let linked = !isInNodeModules(normalizedSrc)
+    if (!linked) {
+      try {
+        linked =
+          normalizePath(safeRealpathSync(normalizedSrc)) !== normalizedSrc
+      } catch {}
+    }
+    if (!linked) continue
+
+    const packageDir = findPackageRoot(normalizedSrc)
+    if (!packageDir) continue
+
+    let packageRealPath = normalizePath(packageDir)
+    try {
+      packageRealPath = normalizePath(safeRealpathSync(packageRealPath))
+    } catch {}
+    // The project's own package is not a linked dependency. Hashing it would
+    // also pull the whole application into the dependency cache fingerprint.
+    if (packageRealPath === rootRealPath) continue
+    linkedPackageDirs.add(packageRealPath)
+  }
+
+  if (!linkedPackageDirs.size) return ''
+
+  const fingerprints = [...linkedPackageDirs]
+    .sort()
+    .map(
+      (packageDir) =>
+        `${normalizePath(packageDir)}:${hashPackageDirectory(packageDir)}`,
+    )
+  return getHash(fingerprints.join('\n'), 16)
+}
+
+function findPackageRoot(file: string): string | undefined {
+  let dir = path.dirname(file)
+  while (dir) {
+    if (tryStatSync(path.join(dir, 'package.json'))?.isFile()) {
+      return dir
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+}
+
+function hashPackageDirectory(packageDir: string): string {
+  const parts: string[] = []
+  const visitedDirs = new Set<string>()
+
+  const hashFile = (file: string, relativePath: string) => {
+    try {
+      parts.push(`${relativePath}:${getHash(fs.readFileSync(file), 16)}`)
+    } catch {}
+  }
+
+  const walk = (dir: string, relativeDir: string) => {
+    let realDir = dir
+    try {
+      realDir = safeRealpathSync(dir)
+    } catch {}
+    if (visitedDirs.has(realDir)) return
+    visitedDirs.add(realDir)
+
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue
+
+      const file = path.join(dir, entry.name)
+      const relativePath = relativeDir
+        ? `${relativeDir}/${entry.name}`
+        : entry.name
+      if (entry.isDirectory()) {
+        walk(file, relativePath)
+      } else if (entry.isFile()) {
+        hashFile(file, relativePath)
+      } else if (entry.isSymbolicLink()) {
+        let stat: fs.Stats
+        try {
+          stat = fs.statSync(file)
+        } catch {
+          continue
+        }
+        if (stat.isDirectory()) {
+          walk(file, relativePath)
+        } else if (stat.isFile()) {
+          hashFile(file, relativePath)
+        }
+      }
+    }
+  }
+
+  walk(packageDir, '')
+  return getHash(parts.join('\n'), 16)
 }
 
 function getOptimizedBrowserHash(
